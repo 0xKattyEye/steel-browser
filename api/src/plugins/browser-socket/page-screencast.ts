@@ -72,8 +72,18 @@ class PageScreencast {
       await this.attach(viewer);
       return;
     }
-    await this.attaching;
-    if (this.lastFrame) this.deliver(viewer, this.lastFrame);
+    do {
+      const attaching = this.attaching;
+      try {
+        await attaching;
+      } catch (err) {
+        if (this.viewers.has(viewer) && this.attaching && this.attaching !== attaching) {
+          continue;
+        }
+        throw err;
+      }
+    } while (this.viewers.has(viewer) && this.attaching);
+    if (this.viewers.has(viewer) && this.lastFrame) this.deliver(viewer, this.lastFrame);
   }
 
   remove(viewer: Viewer) {
@@ -97,6 +107,12 @@ class PageScreencast {
     this.attaching = attaching;
     try {
       await attaching;
+    } catch (err) {
+      if (!this.viewers.has(owner)) {
+        return;
+      }
+      this.remove(owner);
+      throw err;
     } finally {
       if (this.attaching === attaching) this.attaching = null;
     }
@@ -104,7 +120,7 @@ class PageScreencast {
 
   private async start(owner: Viewer) {
     const client = await owner.page.target().createCDPSession();
-    if (this.owner !== owner) {
+    if (this.owner !== owner || !this.viewers.has(owner)) {
       client.detach().catch(() => {});
       return;
     }
@@ -122,12 +138,18 @@ class PageScreencast {
         screenOrientation: { angle: 0, type: isMobile ? "portraitPrimary" : "landscapePrimary" },
         deviceScaleFactor: isMobile ? 3 : 1,
       });
+      if (this.owner !== owner || this.client !== client) {
+        return;
+      }
     }
 
     client.on("Page.screencastFrame", ({ data, sessionId }) =>
       this.onFrame(client, data, sessionId),
     );
     await this.refreshMetadata();
+    if (this.owner !== owner || this.client !== client) {
+      return;
+    }
     await client.send("Page.startScreencast", screencastParams(this.viewport));
   }
 
@@ -139,6 +161,7 @@ class PageScreencast {
     const client = this.client;
     this.client = null;
     this.owner = null;
+    this.attaching = null;
     if (!client) return;
     client.send("Page.stopScreencast").catch(() => {});
     client.detach().catch(() => {});
@@ -256,6 +279,7 @@ class PageScreencast {
     this.refreshingMetadata = true;
     try {
       const [title, favicon] = await Promise.all([getPageTitle(page), getPageFavicon(page)]);
+      if (this.owner?.page !== page) return;
       const next = { url: page.url(), title, favicon };
       const changed = metadataKey(next) !== metadataKey(this.metadata);
       this.metadata = next;

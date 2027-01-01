@@ -158,4 +158,90 @@ describe("subscribeToScreencast", () => {
     expect(JSON.parse(payloads(ws).at(-1)).data).toBe("CCCC");
     leave();
   });
+
+  it("hands off to a waiting viewer when the initial owner fails during attach", async () => {
+    const owner = fakePage();
+    const other = fakePage();
+    let rejectMetrics!: (err: Error) => void;
+    owner.client.send.mockImplementation(async (method: string) => {
+      if (method === "Page.setDeviceMetricsOverride") {
+        await new Promise<void>((_resolve, reject) => {
+          rejectMetrics = reject;
+        });
+      }
+    });
+
+    const ownerSub = subscribeToScreencast(
+      "failover-attach",
+      viewport,
+      fakeSocket(),
+      "json",
+      owner.page,
+    );
+    await vi.waitFor(() => expect(owner.calls("Page.setDeviceMetricsOverride")).toBe(1));
+
+    const otherWs = fakeSocket();
+    const otherSub = subscribeToScreencast(
+      "failover-attach",
+      viewport,
+      otherWs,
+      "json",
+      other.page,
+    );
+
+    rejectMetrics(new Error("owner session closed"));
+
+    await expect(ownerSub).rejects.toThrow("owner session closed");
+    const leaveOther = await otherSub;
+
+    expect(owner.calls("Page.startScreencast")).toBe(0);
+    expect(other.calls("Page.startScreencast")).toBe(1);
+
+    other.emit("CCCC");
+    expect(JSON.parse(payloads(otherWs).at(-1)).data).toBe("CCCC");
+    leaveOther();
+  });
+
+  it("waits for the handed-off attachment before resolving a joining viewer", async () => {
+    const owner = fakePage();
+    const other = fakePage();
+    let resolveOtherMetrics!: () => void;
+    other.client.send.mockImplementation(async (method: string) => {
+      if (method === "Page.setDeviceMetricsOverride") {
+        await new Promise<void>((resolve) => {
+          resolveOtherMetrics = resolve;
+        });
+      }
+    });
+
+    const leaveOwner = await subscribeToScreencast(
+      "handoff-wait",
+      viewport,
+      fakeSocket(),
+      "json",
+      owner.page,
+    );
+    owner.emit("AAAA");
+
+    const otherWs = fakeSocket();
+    let otherSettled = false;
+    const otherSub = subscribeToScreencast("handoff-wait", viewport, otherWs, "json", other.page);
+    void otherSub.finally(() => {
+      otherSettled = true;
+    });
+
+    // Owner leaves right after the second viewer entered add(), triggering handoff to `other`
+    leaveOwner();
+
+    await vi.waitFor(() => expect(other.calls("Page.setDeviceMetricsOverride")).toBe(1));
+    expect(otherSettled).toBe(false);
+
+    resolveOtherMetrics();
+    const leaveOther = await otherSub;
+
+    expect(otherSettled).toBe(true);
+    expect(other.calls("Page.startScreencast")).toBe(1);
+    expect(JSON.parse(payloads(otherWs).at(-1)).data).toBe("AAAA");
+    leaveOther();
+  });
 });
