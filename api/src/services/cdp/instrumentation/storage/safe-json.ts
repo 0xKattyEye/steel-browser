@@ -1,13 +1,17 @@
 export function safeStringify(value: unknown): string {
-  const seen = new WeakSet<object>();
+  const ancestors: object[] = [];
 
   return JSON.stringify(value, function (_key, currentValue) {
     if (typeof currentValue === "object" && currentValue !== null) {
-      if (seen.has(currentValue)) {
+      while (ancestors.length > 0 && ancestors[ancestors.length - 1] !== this) {
+        ancestors.pop();
+      }
+
+      if (ancestors.includes(currentValue)) {
         return "[Circular]";
       }
 
-      seen.add(currentValue);
+      ancestors.push(currentValue);
     }
 
     return currentValue;
