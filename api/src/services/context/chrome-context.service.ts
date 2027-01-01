@@ -11,6 +11,7 @@ export class ChromeContextService extends EventEmitter {
   private logger: FastifyBaseLogger;
   private cached: { key: string; at: number; data: SessionData } | null = null;
   private inFlight: { key: string; promise: Promise<SessionData> } | null = null;
+  private generation = 0;
 
   constructor(logger: FastifyBaseLogger) {
     super();
@@ -18,7 +19,9 @@ export class ChromeContextService extends EventEmitter {
   }
 
   public invalidate(): void {
+    this.generation += 1;
     this.cached = null;
+    this.inFlight = null;
   }
 
   /**
@@ -50,9 +53,12 @@ export class ChromeContextService extends EventEmitter {
       return this.inFlight.promise;
     }
 
+    const generation = this.generation;
     const promise = this.extractSessionData(userDataDir)
       .then((data) => {
-        this.cached = { key: userDataDir, at: Date.now(), data };
+        if (this.generation === generation) {
+          this.cached = { key: userDataDir, at: Date.now(), data };
+        }
         return data;
       })
       .finally(() => {
