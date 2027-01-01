@@ -29,13 +29,25 @@ export const getPageTitle = async (page: Page): Promise<string> => {
 export const getPageFavicon = async (page: Page): Promise<string | null> => {
   try {
     return await page.evaluate(() => {
-      const iconLink = document.querySelector('link[rel="icon"], link[rel="shortcut icon"]');
-      if (iconLink) {
-        const href = iconLink.getAttribute("href");
-        if (href?.startsWith("http")) return href;
-        if (href?.startsWith("//")) return window.location.protocol + href;
-        if (href?.startsWith("/")) return window.location.origin + href;
-        return window.location.origin + "/" + href;
+      const base = document.baseURI || window.location.href;
+      const links = document.querySelectorAll("link[rel]");
+      for (const link of links) {
+        const relTokens = link.getAttribute("rel")?.toLowerCase().split(/\s+/) ?? [];
+        if (!relTokens.includes("icon")) continue;
+        const rawHref = link.getAttribute("href")?.trim();
+        if (!rawHref) continue;
+        try {
+          const resolved = new URL(rawHref, base);
+          if (
+            resolved.protocol === "http:" ||
+            resolved.protocol === "https:" ||
+            (resolved.protocol === "data:" && rawHref.toLowerCase().startsWith("data:image/"))
+          ) {
+            return resolved.href;
+          }
+        } catch {
+          continue;
+        }
       }
       return null;
     });
