@@ -104,6 +104,27 @@ describe("isSimilarConfig", () => {
     });
   });
 
+  describe("fullscreen", () => {
+    it("treats undefined and false as similar", async () => {
+      expect(await isSimilarConfig(base, { ...base, fullscreen: false })).toBe(true);
+      expect(await isSimilarConfig({ ...base, fullscreen: false }, base)).toBe(true);
+    });
+
+    it("treats both true as similar", async () => {
+      expect(
+        await isSimilarConfig({ ...base, fullscreen: true }, { ...base, fullscreen: true }),
+      ).toBe(true);
+    });
+
+    it("treats mismatching fullscreen as not similar", async () => {
+      expect(await isSimilarConfig(base, { ...base, fullscreen: true })).toBe(false);
+      expect(await isSimilarConfig({ ...base, fullscreen: true }, base)).toBe(false);
+      expect(
+        await isSimilarConfig({ ...base, fullscreen: false }, { ...base, fullscreen: true }),
+      ).toBe(false);
+    });
+  });
+
   describe("existing fields are unaffected", () => {
     it("headless mismatch is not similar", async () => {
       const headless: BrowserLauncherOptions = { options: { headless: true } };

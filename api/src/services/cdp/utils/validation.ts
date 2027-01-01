@@ -159,6 +159,9 @@ export async function isSimilarConfig(
   const currentBrowserEmulatesDevice = current.browserEmulatesDevice ?? false;
   const nextBrowserEmulatesDevice = next.browserEmulatesDevice ?? false;
 
+  const currentFullscreen = current.fullscreen ?? false;
+  const nextFullscreen = next.fullscreen ?? false;
+
   const currentWidth = current.dimensions?.width ?? 1920;
   const nextWidth = next.dimensions?.width ?? 1920;
 
@@ -184,6 +187,7 @@ export async function isSimilarConfig(
     currentUserDataDir === nextUserDataDir &&
     currentSkipFingerprint === nextSkipFingerprint &&
     currentBrowserEmulatesDevice === nextBrowserEmulatesDevice &&
+    currentFullscreen === nextFullscreen &&
     currentWidth === nextWidth &&
     currentHeight === nextHeight &&
     currentBlockAds === nextBlockAds &&
