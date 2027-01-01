@@ -7,12 +7,40 @@ export interface AttachNetworkEventsOptions {
 }
 
 const MAX_BODY_SIZE = 1_048_576; // 1 MB
-const TEXT_MIME_PREFIXES = ["text/", "application/json", "application/xml", "application/xhtml"];
+const TEXT_APPLICATION_MIME_TYPES = new Set([
+  "application/json",
+  "application/xml",
+  "application/xhtml+xml",
+  "application/javascript",
+  "application/x-javascript",
+  "application/ecmascript",
+  "application/x-ecmascript",
+]);
 
 function isTextMime(mime: string | undefined): boolean {
   if (!mime) return false;
-  const lower = mime.toLowerCase();
-  return TEXT_MIME_PREFIXES.some((p) => lower.startsWith(p));
+  const essence = mime.split(";", 1)[0].trim().toLowerCase();
+  const slashIndex = essence.indexOf("/");
+  if (slashIndex <= 0 || slashIndex === essence.length - 1) return false;
+
+  const type = essence.slice(0, slashIndex);
+  const subtype = essence.slice(slashIndex + 1);
+  if (type === "text") return true;
+  if (TEXT_APPLICATION_MIME_TYPES.has(essence)) return true;
+  return subtype.endsWith("+json") || subtype.endsWith("+xml");
+}
+
+function decodedBodyByteLength(body: string, base64Encoded: boolean): number {
+  if (!base64Encoded) {
+    return Buffer.byteLength(body, "utf8");
+  }
+  let padding = 0;
+  if (body.endsWith("==")) {
+    padding = 2;
+  } else if (body.endsWith("=")) {
+    padding = 1;
+  }
+  return Math.max(0, Math.floor((body.length * 3) / 4) - padding);
 }
 
 /**
@@ -95,19 +123,21 @@ export function attachNetworkEvents(
     session
       .send("Network.getResponseBody", { requestId: event.requestId })
       .then((result) => {
-        if (result?.body) {
-          logger.record({
-            type: BrowserEventType.ResponseBody,
-            timestamp: new Date().toISOString(),
-            pageId,
-            targetType,
-            responseBody: {
-              requestId: event.requestId,
-              body: result.body,
-              base64Encoded: result.base64Encoded,
-            },
-          });
+        if (!result?.body) return;
+        if (decodedBodyByteLength(result.body, Boolean(result.base64Encoded)) > MAX_BODY_SIZE) {
+          return;
         }
+        logger.record({
+          type: BrowserEventType.ResponseBody,
+          timestamp: new Date().toISOString(),
+          pageId,
+          targetType,
+          responseBody: {
+            requestId: event.requestId,
+            body: result.body,
+            base64Encoded: result.base64Encoded,
+          },
+        });
       })
       .catch(() => {
         // Response body not available (redirects, evicted, etc.) — ignore
