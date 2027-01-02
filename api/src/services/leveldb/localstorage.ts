@@ -146,10 +146,10 @@ export class ChromeLocalStorageReader {
     const ldb = await LocalStoreDb.open(dir);
     try {
       await ldb.load();
-      const result: Record<string, Record<string, string>> = {};
+      const result: Record<string, Record<string, string>> = Object.create(null);
       for (const rec of ldb.records) {
-        if (!result[rec.storageKey]) {
-          result[rec.storageKey] = {};
+        if (!Object.hasOwn(result, rec.storageKey)) {
+          result[rec.storageKey] = Object.create(null);
         }
         result[rec.storageKey][rec.scriptKey] = rec.decoded;
       }
