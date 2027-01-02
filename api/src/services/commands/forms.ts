@@ -135,46 +135,199 @@ export const SELECT = `function (wanted) {
   if (this.matches(":disabled")) {
     return { refused: "disabled" };
   }
-  const tidy = (text) =>
-    String(text == null ? "" : text).replace(/[\\u200B-\\u200D\\u2060\\uFEFF]/g, "").replace(/\\s+/g, " ").trim();
-  const options = Array.from(this.options);
+  const dirty = /[\\u200B-\\u200D\\u2060\\uFEFF]|[^\\S ]|^ | $|  /;
+  const tidy = (text) => {
+    const str = String(text == null ? "" : text);
+    return dirty.test(str)
+      ? str.replace(/[\\u200B-\\u200D\\u2060\\uFEFF]/g, "").replace(/\\s+/g, " ").trim()
+      : str;
+  };
+  const options = this.options;
+  const len = options.length;
+  const wantedLen = wanted.length;
+  let byValue = null;
+  let byLabel = null;
+  let byText = null;
+  let byCase = null;
+  const addMapEntry = (map, key, option) => {
+    const existing = map.get(key);
+    if (existing === undefined) {
+      map.set(key, option);
+    } else if (Array.isArray(existing)) {
+      existing.push(option);
+    } else {
+      map.set(key, [existing, option]);
+    }
+  };
+  const ensureLabelIndexes = () => {
+    byLabel = new Map();
+    byText = new Map();
+    for (let i = 0; i < len; i++) {
+      const option = options[i];
+      const label = tidy(option.label);
+      addMapEntry(byLabel, label, option);
+      if (option.hasAttribute("label")) {
+        const text = tidy(option.text);
+        if (text !== label) {
+          addMapEntry(byText, text, option);
+        }
+      }
+    }
+  };
+  const ensureCaseIndex = () => {
+    byCase = new Map();
+    for (let i = 0; i < len; i++) {
+      const option = options[i];
+      addMapEntry(byCase, tidy(option.label).toLowerCase(), option);
+    }
+  };
   const picked = [];
-  for (const value of wanted) {
-    const byValue = options.filter((option) => option.value === value);
-    const byLabel = options.filter((option) => tidy(option.label) === tidy(value) || tidy(option.text) === tidy(value));
-    const byCase = options.filter((option) => tidy(option.label).toLowerCase() === tidy(value).toLowerCase());
-    const found = byValue.length > 0 ? byValue.slice(0, 1) : byLabel.length > 0 ? byLabel : byCase;
-    if (found.length === 0) {
-      return { missing: value, options: options.slice(0, 30).map((option) => [option.value, tidy(option.label)]) };
+  const pickedSet = new Set();
+  for (let w = 0; w < wantedLen; w++) {
+    const value = wanted[w];
+    let valMatch;
+    if (byValue !== null) {
+      valMatch = byValue.get(value);
+    } else if (wantedLen === 1) {
+      for (let i = 0; i < len; i++) {
+        if (options[i].value === value) {
+          valMatch = options[i];
+          break;
+        }
+      }
+    } else {
+      byValue = new Map();
+      for (let i = 0; i < len; i++) {
+        const option = options[i];
+        const optVal = option.value;
+        if (!byValue.has(optVal)) {
+          byValue.set(optVal, option);
+        }
+      }
+      valMatch = byValue.get(value);
     }
-    if (found.length > 1) {
-      return { ambiguous: value };
+    let option;
+    if (valMatch !== undefined) {
+      option = valMatch;
+    } else {
+      const target = tidy(value);
+      if (wantedLen === 1) {
+        let single = null;
+        let count = 0;
+        for (let i = 0; i < len; i++) {
+          const opt = options[i];
+          if (tidy(opt.label) === target || (opt.hasAttribute("label") && tidy(opt.text) === target)) {
+            if (++count > 1) {
+              return { ambiguous: value };
+            }
+            single = opt;
+          }
+        }
+        if (count === 1) {
+          option = single;
+        } else {
+          const lower = target.toLowerCase();
+          let caseMatch = null;
+          let caseCount = 0;
+          for (let i = 0; i < len; i++) {
+            const opt = options[i];
+            if (tidy(opt.label).toLowerCase() === lower) {
+              if (++caseCount > 1) {
+                return { ambiguous: value };
+              }
+              caseMatch = opt;
+            }
+          }
+          if (caseCount === 0) {
+            const sample = [];
+            const limit = len < 30 ? len : 30;
+            for (let i = 0; i < limit; i++) {
+              sample.push([options[i].value, tidy(options[i].label)]);
+            }
+            return { missing: value, options: sample };
+          }
+          option = caseMatch;
+        }
+      } else {
+        if (byLabel === null) {
+          ensureLabelIndexes();
+        }
+        const labelHit = byLabel.get(target);
+        const textHit = byText.get(target);
+        const labelCount = labelHit === undefined ? 0 : Array.isArray(labelHit) ? labelHit.length : 1;
+        const textCount = textHit === undefined ? 0 : Array.isArray(textHit) ? textHit.length : 1;
+        const matchCount = labelCount + textCount;
+        if (matchCount === 1) {
+          option = labelHit !== undefined ? (Array.isArray(labelHit) ? labelHit[0] : labelHit) : (Array.isArray(textHit) ? textHit[0] : textHit);
+        } else if (matchCount === 0) {
+          if (byCase === null) {
+            ensureCaseIndex();
+          }
+          const caseHit = byCase.get(target.toLowerCase());
+          if (caseHit === undefined) {
+            const sample = [];
+            const limit = len < 30 ? len : 30;
+            for (let i = 0; i < limit; i++) {
+              sample.push([options[i].value, tidy(options[i].label)]);
+            }
+            return { missing: value, options: sample };
+          }
+          if (Array.isArray(caseHit)) {
+            return { ambiguous: value };
+          }
+          option = caseHit;
+        } else {
+          return { ambiguous: value };
+        }
+      }
     }
-    const option = found[0];
     if (option.matches(":disabled")) {
       return { blocked: value };
     }
-    if (!picked.includes(option)) {
+    if (!pickedSet.has(option)) {
+      pickedSet.add(option);
       picked.push(option);
     }
   }
   if (!this.multiple && picked.length > 1) {
     return { single: picked.length };
   }
-  const before = options.map((option) => option.selected);
+  let changed = false;
   if (this.multiple) {
-    for (const option of options) {
-      option.selected = picked.includes(option);
+    for (let i = 0; i < len; i++) {
+      const option = options[i];
+      const want = pickedSet.has(option);
+      if (option.selected !== want) {
+        option.selected = want;
+        changed = true;
+      }
     }
   } else {
-    picked[0].selected = true;
+    const target = picked[0];
+    if (!target.selected) {
+      target.selected = true;
+      changed = true;
+    } else {
+      for (let i = 0; i < len; i++) {
+        if (options[i] !== target && options[i].selected) {
+          changed = true;
+          break;
+        }
+      }
+      if (changed) {
+        target.selected = true;
+      }
+    }
   }
-  const changed = options.some((option, index) => option.selected !== before[index]);
   if (changed) {
     this.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
     this.dispatchEvent(new Event("change", { bubbles: true }));
   }
-  return { selected: picked.map((option) => option.value), changed };
+  const selected = new Array(picked.length);
+  for (let i = 0; i < picked.length; i++) {
+    selected[i] = picked[i].value;
+  }
+  return { selected, changed };
 }`;
 
 export const SCROLL_ELEMENT = `function (dx, dy) {
