@@ -50,7 +50,8 @@ export async function fetchPdf(page: Page, targetUrl: string, options: FetchPdfO
     });
 
   const contentType = String(response.headers["content-type"] ?? "").toLowerCase();
-  if (response.status < 200 || response.status >= 300 || !contentType.includes("application/pdf")) {
+  const mediaType = contentType.split(";", 1)[0].trim();
+  if (response.status < 200 || response.status >= 300 || mediaType !== "application/pdf") {
     throw new Error(`Expected PDF; got status ${response.status} content-type ${contentType}`);
   }
 
@@ -62,15 +63,28 @@ export async function fetchPdf(page: Page, targetUrl: string, options: FetchPdfO
   };
 }
 
-function beforeDeadline<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+export function beforeDeadline<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const abort = () => reject(signal.reason);
+    const abort = () => {
+      signal.removeEventListener("abort", abort);
+      reject(signal.reason);
+    };
     if (signal.aborted) {
+      work.catch(() => undefined);
       abort();
       return;
     }
     signal.addEventListener("abort", abort, { once: true });
-    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+    work.then(
+      (value) => {
+        signal.removeEventListener("abort", abort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", abort);
+        reject(error);
+      },
+    );
   });
 }
 

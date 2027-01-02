@@ -2,7 +2,7 @@ import http from "node:http";
 import { AddressInfo } from "node:net";
 import { Server as ProxyServer } from "proxy-chain";
 import { afterEach, describe, expect, it } from "vitest";
-import { fetchPdf } from "../fetchPdf.js";
+import { beforeDeadline, fetchPdf } from "../fetchPdf.js";
 
 type Handler = (req: http.IncomingMessage, res: http.ServerResponse) => void;
 
@@ -121,6 +121,83 @@ describe("fetchPdf", () => {
     await expect(fetchPdf(browserPage(), `${target.origin}/paper.pdf`)).rejects.toThrow(
       "Expected PDF; got status 200 content-type text/html",
     );
+  });
+
+  it("accepts application/pdf with parameters and rejects non-pdf media types containing application/pdf as a substring", async () => {
+    const withParams = await startTarget(
+      respond(200, "Application/PDF; charset=binary", "%PDF-1.7 test"),
+    );
+    const result = await fetchPdf(browserPage(), `${withParams.origin}/paper.pdf`);
+    expect(result.buffer.toString()).toBe("%PDF-1.7 test");
+    expect(result.contentType).toBe("application/pdf; charset=binary");
+
+    for (const invalidType of [
+      "text/plain; note=application/pdf",
+      "application/pdf-extra",
+      "application/pdf2",
+      "x-application/pdf",
+      "application/pdf+xml",
+    ]) {
+      const target = await startTarget(respond(200, invalidType, "not a pdf"));
+      await expect(fetchPdf(browserPage(), `${target.origin}/paper.pdf`)).rejects.toThrow(
+        `Expected PDF; got status 200 content-type ${invalidType.toLowerCase()}`,
+      );
+    }
+  });
+
+  it("does not emit an unhandled rejection when page inspection rejects after the deadline expires", async () => {
+    const target = await startTarget(pdf);
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    try {
+      const lateFailingPage = {
+        cookies: () =>
+          new Promise((_, reject) => {
+            setTimeout(() => reject(new Error("Target closed after timeout")), 50);
+          }),
+        evaluate: async () => "PageAgent/1.0",
+        browser: () => ({ userAgent: async () => "BrowserAgent/1.0" }),
+      } as never;
+
+      await expect(
+        fetchPdf(lateFailingPage, `${target.origin}/paper.pdf`, { timeoutMs: 20 }),
+      ).rejects.toThrow("PDF download timed out after 20 ms");
+
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("suppresses late rejections in beforeDeadline when the signal is already aborted", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    try {
+      const controller = new AbortController();
+      controller.abort(new Error("deadline exceeded"));
+
+      let rejectWork!: (reason?: unknown) => void;
+      const work = new Promise<string>((_, reject) => {
+        rejectWork = reject;
+      });
+
+      await expect(beforeDeadline(work, controller.signal)).rejects.toThrow("deadline exceeded");
+      rejectWork(new Error("late failure"));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 
   it("rejects an error status from the target", async () => {
