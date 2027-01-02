@@ -14,6 +14,20 @@ const ALLOWED_ACTIONS = new Set([
   "drag",
 ]);
 
+function isUnicodeWhitespaceCode(c: number): boolean {
+  return (
+    c === 0x00a0 ||
+    c === 0x1680 ||
+    (c >= 0x2000 && c <= 0x200a) ||
+    c === 0x2028 ||
+    c === 0x2029 ||
+    c === 0x202f ||
+    c === 0x205f ||
+    c === 0x3000 ||
+    c === 0xfeff
+  );
+}
+
 export interface BrowserInteractionWirePayload {
   source?: unknown;
   timestamp?: unknown;
@@ -22,11 +36,95 @@ export interface BrowserInteractionWirePayload {
 
 export function truncateBrowserInteractionText(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
-  const normalized = value.replace(/\s+/g, " ").trim();
-  if (!normalized) return undefined;
-  return normalized.length > MAX_BROWSER_INTERACTION_TEXT_LENGTH
-    ? `${normalized.slice(0, MAX_BROWSER_INTERACTION_TEXT_LENGTH - 3)}...`
-    : normalized;
+  const len = value.length;
+  if (len === 0) return undefined;
+
+  const maxLen = MAX_BROWSER_INTERACTION_TEXT_LENGTH;
+  const probeLen = len <= maxLen ? len : maxLen + 1;
+
+  // Single-pass O(min(N, 257)) clean fast path: zero allocations for strings
+  // without leading/trailing/collapsed/non-ASCII whitespace.
+  let prevSpace = false;
+  for (let i = 0; i < probeLen; i++) {
+    const c = value.charCodeAt(i);
+    if ((c - 0x21) >>> 0 <= 0x5d) {
+      prevSpace = false;
+      continue;
+    }
+    if (c === 32) {
+      if (prevSpace || i === 0 || i === len - 1) {
+        return truncateSlow(value, len, maxLen);
+      }
+      prevSpace = true;
+      continue;
+    }
+    if (c >= 9 && c <= 13) {
+      return truncateSlow(value, len, maxLen);
+    }
+    if (c >= 128 && isUnicodeWhitespaceCode(c)) {
+      return truncateSlow(value, len, maxLen);
+    }
+    prevSpace = false;
+  }
+
+  // If we scanned past maxLen characters without seeing any whitespace, the
+  // normalized string is guaranteed to exceed maxLen regardless of the rest.
+  return len > maxLen ? `${value.slice(0, maxLen - 3)}...` : value;
+}
+
+function truncateSlow(value: string, len: number, maxLen: number): string | undefined {
+  const limit = maxLen - 3;
+  const stopAt = maxLen + 1;
+  let out = "";
+  let outLen = 0;
+  let inSpace = false;
+  let chunkStart = 0;
+
+  for (let i = 0; i < len; i++) {
+    const c = value.charCodeAt(i);
+    if (c === 32 || (c >= 9 && c <= 13) || (c >= 128 && isUnicodeWhitespaceCode(c))) {
+      if (i > chunkStart) {
+        const remaining = stopAt - outLen;
+        const take = i - chunkStart;
+        if (inSpace && outLen > 0) {
+          if (remaining <= 1) {
+            out += " ";
+            outLen = stopAt;
+            break;
+          }
+          const copy = take > remaining - 1 ? remaining - 1 : take;
+          out += " " + value.slice(chunkStart, chunkStart + copy);
+          outLen += 1 + copy;
+        } else {
+          const copy = take > remaining ? remaining : take;
+          out += value.slice(chunkStart, chunkStart + copy);
+          outLen += copy;
+        }
+        if (outLen >= stopAt) {
+          break;
+        }
+      }
+      chunkStart = i + 1;
+      inSpace = true;
+    }
+  }
+
+  if (outLen < stopAt && chunkStart < len) {
+    const remaining = stopAt - outLen;
+    const take = len - chunkStart;
+    if (inSpace && outLen > 0) {
+      const copy = take > remaining - 1 ? remaining - 1 : take;
+      out += " " + value.slice(chunkStart, chunkStart + copy);
+      outLen += 1 + copy;
+    } else {
+      const copy = take > remaining ? remaining : take;
+      out += value.slice(chunkStart, chunkStart + copy);
+      outLen += copy;
+    }
+  }
+
+  if (outLen === 0) return undefined;
+  return outLen > maxLen ? `${out.slice(0, limit)}...` : out;
 }
 
 function optionalNumber(value: unknown): number | undefined {
@@ -51,10 +149,16 @@ function sanitizeTarget(value: unknown): BrowserInteractionEvent["interaction"][
   const selector = toRecord(target.selector);
   const boundingBox = toRecord(target.boundingBox);
 
-  const x = optionalNumber(boundingBox?.x);
-  const y = optionalNumber(boundingBox?.y);
-  const width = optionalNumber(boundingBox?.width);
-  const height = optionalNumber(boundingBox?.height);
+  let box: { x: number; y: number; width: number; height: number } | undefined;
+  if (boundingBox) {
+    const x = optionalNumber(boundingBox.x);
+    const y = optionalNumber(boundingBox.y);
+    const width = optionalNumber(boundingBox.width);
+    const height = optionalNumber(boundingBox.height);
+    if (x !== undefined && y !== undefined && width !== undefined && height !== undefined) {
+      box = { x, y, width, height };
+    }
+  }
 
   return {
     tagName: optionalString(target.tagName),
@@ -82,10 +186,7 @@ function sanitizeTarget(value: unknown): BrowserInteractionEvent["interaction"][
           aria: optionalString(selector.aria),
         }
       : undefined,
-    boundingBox:
-      x !== undefined && y !== undefined && width !== undefined && height !== undefined
-        ? { x, y, width, height }
-        : undefined,
+    boundingBox: box,
   };
 }
 
@@ -96,8 +197,8 @@ export function sanitizeInteractionPayload(
   const interaction = toRecord(parsed?.interaction);
   if (!interaction) return null;
 
-  const action = interaction?.action;
-  const eventType = interaction?.eventType;
+  const action = interaction.action;
+  const eventType = interaction.eventType;
 
   if (typeof action !== "string" || !ALLOWED_ACTIONS.has(action)) return null;
   if (typeof eventType !== "string") return null;
@@ -107,14 +208,33 @@ export function sanitizeInteractionPayload(
   const value = toRecord(interaction.value);
   const page = toRecord(interaction.page);
 
-  const x = optionalNumber(pointer?.x);
-  const y = optionalNumber(pointer?.y);
-  const startX = optionalNumber(pointer?.startX);
-  const startY = optionalNumber(pointer?.startY);
-  const endX = optionalNumber(pointer?.endX);
-  const endY = optionalNumber(pointer?.endY);
-  const hasDragPointer =
-    startX !== undefined || startY !== undefined || endX !== undefined || endY !== undefined;
+  let sanitizedPointer: BrowserInteractionEvent["interaction"]["pointer"];
+  if (pointer) {
+    const startX = optionalNumber(pointer.startX);
+    const startY = optionalNumber(pointer.startY);
+    const endX = optionalNumber(pointer.endX);
+    const endY = optionalNumber(pointer.endY);
+    if (startX !== undefined || startY !== undefined || endX !== undefined || endY !== undefined) {
+      sanitizedPointer = {
+        startX,
+        startY,
+        endX,
+        endY,
+        button: optionalNumber(pointer.button),
+      };
+    } else {
+      const x = optionalNumber(pointer.x);
+      const y = optionalNumber(pointer.y);
+      if (x !== undefined && y !== undefined) {
+        sanitizedPointer = {
+          x,
+          y,
+          button: optionalNumber(pointer.button),
+          clickCount: optionalNumber(pointer.clickCount),
+        };
+      }
+    }
+  }
 
   return {
     action: action as BrowserInteractionEvent["interaction"]["action"],
@@ -125,22 +245,7 @@ export function sanitizeInteractionPayload(
       action === "drag" && typeof interaction.endTimestamp === "string"
         ? interaction.endTimestamp
         : undefined,
-    pointer: hasDragPointer
-      ? {
-          startX,
-          startY,
-          endX,
-          endY,
-          button: optionalNumber(pointer?.button),
-        }
-      : x !== undefined && y !== undefined
-      ? {
-          x,
-          y,
-          button: optionalNumber(pointer?.button),
-          clickCount: optionalNumber(pointer?.clickCount),
-        }
-      : undefined,
+    pointer: sanitizedPointer,
     keyboard: keyboard
       ? {
           key: optionalString(keyboard.key),

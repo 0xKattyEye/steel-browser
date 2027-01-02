@@ -391,4 +391,71 @@ describe("browser interaction injected script", () => {
     expect(payloads(binding)).toHaveLength(1);
     dom.window.close();
   });
+
+  it("builds accurate nth-of-type css paths across mixed sibling tags", () => {
+    const { dom, binding } = createDom(`
+      <main>
+        <div class="row">
+          <span>Label 1</span>
+          <button>First</button>
+          <p>Divider</p>
+          <button>Second</button>
+          <button class="target">Third</button>
+        </div>
+      </main>
+    `);
+    const target = dom.window.document.querySelector("button.target")!;
+    target.dispatchEvent(
+      new dom.window.MouseEvent("click", { bubbles: true, composed: true, detail: 1 }),
+    );
+
+    const [payload] = payloads(binding);
+    expect(payload.interaction.target.selector.css).toBe(
+      "html > body > main > div > button:nth-of-type(3)",
+    );
+    dom.window.close();
+  });
+
+  it("normalizes multi-child direct text and preserves aria-label priority", () => {
+    const { dom, binding } = createDom(`
+      <button id="with-label" aria-label="  Primary   Action  ">
+        <span>Icon</span>
+        \n\t
+        Visible   Label\n  Text
+      </button>
+    `);
+    const button = dom.window.document.querySelector("#with-label")!;
+    button.dispatchEvent(
+      new dom.window.MouseEvent("click", { bubbles: true, composed: true, detail: 1 }),
+    );
+
+    const [payload] = payloads(binding);
+    expect(payload.interaction.target.accessibleName).toBe("Primary Action");
+    expect(payload.interaction.target.text).toBe("Visible Label Text");
+    expect(payload.interaction.target.attributes.ariaLabel).toBe("Primary Action");
+    expect(payload.interaction.target.selector.aria).toBe('[aria-label="Primary\\ Action"]');
+    dom.window.close();
+  });
+
+  it("detects all sensitive field keyword categories case-insensitively and spares normal fields", () => {
+    const { dom, binding } = createDom(`
+      <input id="f1" name="USER_PWD" />
+      <input id="f2" placeholder="Enter CVV code" />
+      <input id="f3" aria-label="Social Security Number" />
+      <input id="f4" name="tax_identifier" />
+      <input id="f5" autocomplete="cc-exp" />
+      <input id="f6" autocomplete="new-password" />
+      <input id="f7" name="API_SECRET" />
+      <input id="f8" name="display_name" placeholder="Your full name" />
+    `);
+    const inputs = Array.from(dom.window.document.querySelectorAll("input")) as HTMLInputElement[];
+    for (const input of inputs) {
+      input.value = "sample";
+      input.dispatchEvent(new dom.window.Event("input", { bubbles: true, composed: true }));
+    }
+
+    const redactedFlags = payloads(binding).map((p) => p.interaction.value.redacted === true);
+    expect(redactedFlags).toEqual([true, true, true, true, true, true, true, false]);
+    dom.window.close();
+  });
 });

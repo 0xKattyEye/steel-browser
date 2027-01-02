@@ -121,4 +121,42 @@ describe("browser interaction sanitizer", () => {
     expect(truncateBrowserInteractionText("   ")).toBeUndefined();
     expect(truncateBrowserInteractionText(1)).toBeUndefined();
   });
+
+  it("handles exact truncation boundaries and long dirty Unicode strings", () => {
+    const exact256 = "a".repeat(MAX_BROWSER_INTERACTION_TEXT_LENGTH);
+    expect(truncateBrowserInteractionText(exact256)).toBe(exact256);
+    expect(truncateBrowserInteractionText(`   ${exact256}   \n\t  `)).toBe(exact256);
+
+    const exact257 = "b".repeat(MAX_BROWSER_INTERACTION_TEXT_LENGTH + 1);
+    expect(truncateBrowserInteractionText(exact257)).toBe(`${"b".repeat(253)}...`);
+    expect(truncateBrowserInteractionText(`  ${exact257}  `)).toBe(`${"b".repeat(253)}...`);
+
+    const boundaryAfterWs = `${"c".repeat(253)}\u00a0\u3000\ufeff  d`;
+    expect(truncateBrowserInteractionText(boundaryAfterWs)).toBe(`${"c".repeat(253)} d`);
+    expect(truncateBrowserInteractionText(`${boundaryAfterWs}e`)).toBe(`${"c".repeat(253)} de`);
+    expect(truncateBrowserInteractionText(`${boundaryAfterWs}ef`)).toBe(`${"c".repeat(253)}...`);
+
+    const longDirty = ` \n\t${"Quarterly Report\u00a0\u2003Details\r\n".repeat(600)}  `;
+    const truncated = truncateBrowserInteractionText(longDirty);
+    expect(truncated).toHaveLength(MAX_BROWSER_INTERACTION_TEXT_LENGTH);
+    expect(truncated?.endsWith("...")).toBe(true);
+    expect(truncated?.startsWith("Quarterly Report Details Quarterly Report")).toBe(true);
+
+    expect(truncateBrowserInteractionText("\u00a0\u3000\ufeff\r\n\t   ")).toBeUndefined();
+  });
+
+  it("rejects partial bounding boxes and keeps non-drag end metadata empty", () => {
+    const partialBox = sanitizeInteractionPayload({
+      interaction: {
+        action: "click",
+        eventType: "click",
+        endTarget: { tagName: "button" },
+        endTimestamp: "2027-01-02T00:00:01.000Z",
+        target: { tagName: "button", boundingBox: { x: 1, y: 2, width: 10 } },
+      },
+    });
+    expect(partialBox?.target?.boundingBox).toBeUndefined();
+    expect(partialBox?.endTarget).toBeUndefined();
+    expect(partialBox?.endTimestamp).toBeUndefined();
+  });
 });

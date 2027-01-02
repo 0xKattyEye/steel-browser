@@ -26,23 +26,134 @@ export function installBrowserInteractionLogger(options: BrowserInteractionLogge
     enumerable: false,
   });
 
+  const isUnicodeWhitespace = (c: number) =>
+    c === 0x00a0 ||
+    c === 0x1680 ||
+    (c >= 0x2000 && c <= 0x200a) ||
+    c === 0x2028 ||
+    c === 0x2029 ||
+    c === 0x202f ||
+    c === 0x205f ||
+    c === 0x3000 ||
+    c === 0xfeff;
+
+  const compactSlow = (value: string, len: number) => {
+    const limit = maxTextLength - 3;
+    const stopAt = maxTextLength + 1;
+    let out = "";
+    let outLen = 0;
+    let inSpace = false;
+    let chunkStart = 0;
+
+    for (let i = 0; i < len; i++) {
+      const c = value.charCodeAt(i);
+      if (c === 32 || (c >= 9 && c <= 13) || (c >= 128 && isUnicodeWhitespace(c))) {
+        if (i > chunkStart) {
+          const remaining = stopAt - outLen;
+          const take = i - chunkStart;
+          if (inSpace && outLen > 0) {
+            if (remaining <= 1) {
+              out += " ";
+              outLen = stopAt;
+              break;
+            }
+            const copy = take > remaining - 1 ? remaining - 1 : take;
+            out += " " + value.slice(chunkStart, chunkStart + copy);
+            outLen += 1 + copy;
+          } else {
+            const copy = take > remaining ? remaining : take;
+            out += value.slice(chunkStart, chunkStart + copy);
+            outLen += copy;
+          }
+          if (outLen >= stopAt) {
+            break;
+          }
+        }
+        chunkStart = i + 1;
+        inSpace = true;
+      }
+    }
+
+    if (outLen < stopAt && chunkStart < len) {
+      const remaining = stopAt - outLen;
+      const take = len - chunkStart;
+      if (inSpace && outLen > 0) {
+        const copy = take > remaining - 1 ? remaining - 1 : take;
+        out += " " + value.slice(chunkStart, chunkStart + copy);
+        outLen += 1 + copy;
+      } else {
+        const copy = take > remaining ? remaining : take;
+        out += value.slice(chunkStart, chunkStart + copy);
+        outLen += copy;
+      }
+    }
+
+    if (outLen === 0) return undefined;
+    return outLen > maxTextLength ? out.slice(0, limit) + "..." : out;
+  };
+
   const compact = (value: unknown) => {
     if (typeof value !== "string") return undefined;
-    const normalized = value.replace(/\s+/g, " ").trim();
-    if (!normalized) return undefined;
-    return normalized.length > maxTextLength
-      ? normalized.slice(0, maxTextLength - 3) + "..."
-      : normalized;
+    const len = value.length;
+    if (len === 0) return undefined;
+    const probeLen = len <= maxTextLength ? len : maxTextLength + 1;
+    let prevSpace = false;
+    for (let i = 0; i < probeLen; i++) {
+      const c = value.charCodeAt(i);
+      if ((c - 0x21) >>> 0 <= 0x5d) {
+        prevSpace = false;
+        continue;
+      }
+      if (c === 32) {
+        if (prevSpace || i === 0 || i === len - 1) {
+          return compactSlow(value, len);
+        }
+        prevSpace = true;
+        continue;
+      }
+      if (c >= 9 && c <= 13) {
+        return compactSlow(value, len);
+      }
+      if (c >= 128 && isUnicodeWhitespace(c)) {
+        return compactSlow(value, len);
+      }
+      prevSpace = false;
+    }
+    return len > maxTextLength ? value.slice(0, maxTextLength - 3) + "..." : value;
+  };
+
+  const hasNonWhitespace = (text: string) => {
+    const len = text.length;
+    for (let i = 0; i < len; i++) {
+      const c = text.charCodeAt(i);
+      if (c === 32 || (c >= 9 && c <= 13) || (c >= 128 && isUnicodeWhitespace(c))) {
+        continue;
+      }
+      return true;
+    }
+    return false;
   };
 
   const directText = (element: unknown) => {
     if (!(element instanceof Element)) return undefined;
 
+    const childNodes = element.childNodes;
+    const count = childNodes.length;
+    if (count === 0) return undefined;
+    if (count === 1) {
+      const only = childNodes[0];
+      if (only.nodeType !== 3) return undefined;
+      const text = only.textContent || "";
+      if (!text || !hasNonWhitespace(text)) return undefined;
+      return compact(text.length > maxTextLength ? " " + text.slice(0, maxTextLength) : text);
+    }
+
     let value = "";
-    for (const node of element.childNodes) {
-      if (node.nodeType !== Node.TEXT_NODE) continue;
+    for (let i = 0; i < count; i++) {
+      const node = childNodes[i];
+      if (node.nodeType !== 3) continue;
       const text = node.textContent || "";
-      if (!/\S/.test(text)) continue;
+      if (!text || !hasNonWhitespace(text)) continue;
 
       const remaining = maxTextLength - value.length;
       if (remaining <= 0) break;
@@ -68,8 +179,9 @@ export function installBrowserInteractionLogger(options: BrowserInteractionLogge
   const testAttributeNames = ["data-testid", "data-test", "data-cy"];
 
   const testAttribute = (element: Element) => {
-    for (const name of testAttributeNames) {
-      const value = attr(element, name);
+    for (let i = 0; i < testAttributeNames.length; i++) {
+      const name = testAttributeNames[i];
+      const value = compact(element.getAttribute(name) || undefined);
       if (value) return { name, value };
     }
     return undefined;
@@ -95,15 +207,17 @@ export function installBrowserInteractionLogger(options: BrowserInteractionLogge
     return undefined;
   };
 
-  const associatedLabel = (element: Element) => {
+  const associatedLabel = (element: Element, rawId?: string) => {
     if (element instanceof HTMLInputElement && element.labels && element.labels.length > 0) {
-      return compact(
-        Array.from(element.labels)
-          .map((label) => label.textContent || "")
-          .join(" "),
-      );
+      const labels = element.labels;
+      let combined = "";
+      for (let i = 0; i < labels.length; i++) {
+        const text = labels[i].textContent;
+        if (text) combined = combined ? combined + " " + text : text;
+      }
+      return compact(combined || undefined);
     }
-    const id = (element as HTMLElement).id;
+    const id = rawId !== undefined ? rawId : (element as HTMLElement).id;
     if (!id) return undefined;
     try {
       const label = document.querySelector('label[for="' + cssEscape(id) + '"]');
@@ -116,13 +230,29 @@ export function installBrowserInteractionLogger(options: BrowserInteractionLogge
   const labelledByText = (element: Element) => {
     const ids = attr(element, "aria-labelledby");
     if (!ids) return undefined;
-    return compact(
-      ids
-        .split(/\s+/)
-        .map((id) => document.getElementById(id)?.textContent || "")
-        .join(" "),
-    );
+    let combined = "";
+    const tokenPattern = /\S+/g;
+    let match = tokenPattern.exec(ids);
+    while (match !== null) {
+      const text = document.getElementById(match[0])?.textContent;
+      if (text) combined = combined ? combined + " " + text : text;
+      match = tokenPattern.exec(ids);
+    }
+    return compact(combined || undefined);
   };
+
+  const meaningfulTags = new Set([
+    "button",
+    "a",
+    "input",
+    "textarea",
+    "select",
+    "summary",
+    "label",
+  ]);
+
+  const sensitivePattern =
+    /password|passwd|pwd|secret|card|cc-number|cc-csc|cc-exp|cvv|cvc|ssn|social|otp|tax/i;
 
   let scriptRunning = false;
   let scriptedWindowStart = 0;
@@ -166,20 +296,11 @@ export function installBrowserInteractionLogger(options: BrowserInteractionLogge
     (element instanceof HTMLElement &&
       (isContentEditable(element) || element.hasAttribute("contenteditable")));
 
-  const accessibleName = (element: Element) =>
-    attr(element, "aria-label") ||
-    labelledByText(element) ||
-    associatedLabel(element) ||
-    attr(element, "alt") ||
-    attr(element, "title") ||
-    attr(element, "placeholder") ||
-    (isEditableElement(element) ? undefined : directText(element));
-
   const isMeaningfulElement = (element: unknown) => {
     if (!(element instanceof Element)) return false;
     const tagName = element.tagName.toLowerCase();
     return (
-      ["button", "a", "input", "textarea", "select", "summary", "label"].includes(tagName) ||
+      meaningfulTags.has(tagName) ||
       element.hasAttribute("role") ||
       element.hasAttribute("aria-label") ||
       element.hasAttribute("data-testid") ||
@@ -191,16 +312,17 @@ export function installBrowserInteractionLogger(options: BrowserInteractionLogge
 
   const meaningfulElementFromPath = (event: Event) => {
     const path = typeof event.composedPath === "function" ? event.composedPath() : [];
-    for (const item of path) {
+    for (let i = 0; i < path.length; i++) {
+      const item = path[i];
       if (isMeaningfulElement(item)) return item as Element;
     }
     return event.target instanceof Element ? event.target : undefined;
   };
 
-  const cssPath = (element: Element) => {
+  const cssPath = (element: Element, rootTestAttr?: { name: string; value: string } | null) => {
     const parts: string[] = [];
     let current: Element | null = element;
-    while (current && current.nodeType === Node.ELEMENT_NODE && parts.length < 5) {
+    while (current && current.nodeType === 1 && parts.length < 5) {
       const tagName = current.tagName.toLowerCase();
       const id = current.getAttribute("id");
       if (id) {
@@ -208,16 +330,27 @@ export function installBrowserInteractionLogger(options: BrowserInteractionLogge
         break;
       }
       let part = tagName;
-      const testAttr = testAttribute(current);
+      const testAttr =
+        current === element && rootTestAttr !== undefined ? rootTestAttr : testAttribute(current);
       if (testAttr) {
         part += testAttributeSelector(testAttr);
       } else {
         const parent = current.parentElement;
         if (parent) {
-          const siblings = Array.from(parent.children).filter(
-            (child) => child.tagName === current?.tagName,
-          );
-          if (siblings.length > 1) part += ":nth-of-type(" + (siblings.indexOf(current) + 1) + ")";
+          const targetTag = current.tagName;
+          let siblingCount = 0;
+          let typeIndex = 0;
+          for (
+            let child = parent.firstElementChild;
+            child !== null;
+            child = child.nextElementSibling
+          ) {
+            if (child.tagName === targetTag) {
+              siblingCount++;
+              if (child === current) typeIndex = siblingCount;
+            }
+          }
+          if (siblingCount > 1) part += ":nth-of-type(" + typeIndex + ")";
         }
       }
       parts.unshift(part);
@@ -226,42 +359,61 @@ export function installBrowserInteractionLogger(options: BrowserInteractionLogge
     return compact(parts.join(" > "));
   };
 
-  const selectorCandidates = (element: Element) => {
-    const id = attr(element, "id");
-    const testAttr = testAttribute(element);
-    const name = attr(element, "name");
-    const ariaLabel = attr(element, "aria-label");
-    return {
-      id: id ? "#" + cssEscape(id) : undefined,
-      testId: testAttr ? testAttributeSelector(testAttr) : undefined,
-      name: name ? '[name="' + cssEscape(name) + '"]' : undefined,
-      aria: ariaLabel ? '[aria-label="' + cssEscape(ariaLabel) + '"]' : undefined,
-      css: cssPath(element),
-    };
-  };
-
   const targetSnapshot = (event: Event) => {
     const element = meaningfulElementFromPath(event);
     if (!(element instanceof Element)) return undefined;
     const rect = scriptRunning ? undefined : element.getBoundingClientRect();
-    const testId =
-      attr(element, "data-testid") || attr(element, "data-test") || attr(element, "data-cy");
+
+    const rawId = element.getAttribute("id") || "";
+    const id = compact(rawId || undefined);
+    const name = compact(element.getAttribute("name") || undefined);
+    const ariaLabel = compact(element.getAttribute("aria-label") || undefined);
+    const placeholder = compact(element.getAttribute("placeholder") || undefined);
+    const title = compact(element.getAttribute("title") || undefined);
+    const testAttr = testAttribute(element);
+    const editable = isEditableElement(element);
+
+    let cachedDirectText: string | undefined;
+    let hasDirectText = false;
+    const getDirectText = () => {
+      if (!hasDirectText) {
+        cachedDirectText = directText(element);
+        hasDirectText = true;
+      }
+      return cachedDirectText;
+    };
+
+    const resolvedAccessibleName =
+      ariaLabel ||
+      labelledByText(element) ||
+      associatedLabel(element, rawId) ||
+      compact(element.getAttribute("alt") || undefined) ||
+      title ||
+      placeholder ||
+      (editable ? undefined : getDirectText());
+
     return {
       tagName: compact(element.tagName.toLowerCase()),
-      role: attr(element, "role") || implicitRole(element),
-      accessibleName: accessibleName(element),
-      text: isEditableElement(element) ? undefined : directText(element),
+      role: compact(element.getAttribute("role") || undefined) || implicitRole(element),
+      accessibleName: resolvedAccessibleName,
+      text: editable ? undefined : getDirectText(),
       attributes: {
-        id: attr(element, "id"),
-        name: attr(element, "name"),
-        type: attr(element, "type"),
-        href: attr(element, "href"),
-        ariaLabel: attr(element, "aria-label"),
-        placeholder: attr(element, "placeholder"),
-        title: attr(element, "title"),
-        testId,
+        id,
+        name,
+        type: compact(element.getAttribute("type") || undefined),
+        href: compact(element.getAttribute("href") || undefined),
+        ariaLabel,
+        placeholder,
+        title,
+        testId: testAttr?.value,
       },
-      selector: selectorCandidates(element),
+      selector: {
+        id: id ? "#" + cssEscape(id) : undefined,
+        testId: testAttr ? testAttributeSelector(testAttr) : undefined,
+        name: name ? '[name="' + cssEscape(name) + '"]' : undefined,
+        aria: ariaLabel ? '[aria-label="' + cssEscape(ariaLabel) + '"]' : undefined,
+        css: cssPath(element, testAttr),
+      },
       boundingBox: rect && {
         x: rect.x,
         y: rect.y,
@@ -271,42 +423,37 @@ export function installBrowserInteractionLogger(options: BrowserInteractionLogge
     };
   };
 
-  const sensitiveKeywords = [
-    "password",
-    "passwd",
-    "pwd",
-    "secret",
-    "card",
-    "cardnumber",
-    "cc-number",
-    "cc-csc",
-    "cc-exp",
-    "cvv",
-    "cvc",
-    "ssn",
-    "social",
-    "otp",
-    "tax",
-  ];
-
   const isSensitiveField = (target: unknown) => {
     if (!(target instanceof Element)) return false;
     if (target instanceof HTMLInputElement) {
-      const type = (target.type || "").toLowerCase();
-      if (type === "password") return true;
-      const autocomplete = (target.getAttribute("autocomplete") || "").toLowerCase();
-      if (autocomplete.startsWith("cc-")) return true;
-      if (autocomplete === "current-password" || autocomplete === "new-password") return true;
-      if (autocomplete === "one-time-code") return true;
+      const type = target.type;
+      if (type === "password" || (type && type.toLowerCase() === "password")) return true;
+      const autocomplete = target.getAttribute("autocomplete");
+      if (autocomplete) {
+        const lower = autocomplete.toLowerCase();
+        if (
+          lower.startsWith("cc-") ||
+          lower === "current-password" ||
+          lower === "new-password" ||
+          lower === "one-time-code"
+        ) {
+          return true;
+        }
+      }
     }
-    const haystacks = [
-      target.getAttribute("name") || "",
-      (target as HTMLElement).id || "",
-      target.getAttribute("aria-label") || "",
-      target.getAttribute("placeholder") || "",
-      ...testAttributeNames.map((name) => target.getAttribute(name) || ""),
-    ].map((s) => s.toLowerCase());
-    return haystacks.some((s) => sensitiveKeywords.some((kw) => s.includes(kw)));
+    const name = target.getAttribute("name");
+    if (name && sensitivePattern.test(name)) return true;
+    const id = (target as HTMLElement).id;
+    if (id && sensitivePattern.test(id)) return true;
+    const ariaLabel = target.getAttribute("aria-label");
+    if (ariaLabel && sensitivePattern.test(ariaLabel)) return true;
+    const placeholder = target.getAttribute("placeholder");
+    if (placeholder && sensitivePattern.test(placeholder)) return true;
+    for (let i = 0; i < testAttributeNames.length; i++) {
+      const value = target.getAttribute(testAttributeNames[i]);
+      if (value && sensitivePattern.test(value)) return true;
+    }
+    return false;
   };
 
   const valueSnapshot = (event: Event) => {
@@ -325,15 +472,16 @@ export function installBrowserInteractionLogger(options: BrowserInteractionLogge
     const rawValue = typeof target.value === "string" ? target.value : undefined;
     const valueLength = typeof rawValue === "string" ? rawValue.length : undefined;
     const sensitive = isSensitiveField(target);
+    const checked =
+      target instanceof HTMLInputElement && (target.type === "checkbox" || target.type === "radio")
+        ? target.checked
+        : undefined;
     return {
       inputType,
       valueLength,
       text: undefined,
       redacted: sensitive || undefined,
-      checked:
-        target instanceof HTMLInputElement && ["checkbox", "radio"].includes(target.type)
-          ? target.checked
-          : undefined,
+      checked,
     };
   };
 
