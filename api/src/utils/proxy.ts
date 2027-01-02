@@ -1,3 +1,4 @@
+import type { Socket } from "node:net";
 import { env } from "../env.js";
 import { SessionService } from "../services/session.service.js";
 import { makePassthrough, PassthroughServer } from "./passthrough-proxy.js";
@@ -68,10 +69,24 @@ export class ProxyServer extends Server implements IProxyServer {
   }
 
   async close(force = false): Promise<void> {
-    const socketsClosed = [...this.connections.values()].map(
-      (socket) => new Promise<void>((resolve) => socket.once("close", () => resolve())),
-    );
-    await super.close(force);
-    await Promise.all(socketsClosed);
+    const listeners: Array<readonly [Socket, () => void]> = [];
+    const socketsClosed = [...this.connections.values()]
+      .filter((socket) => !socket.destroyed)
+      .map(
+        (socket) =>
+          new Promise<void>((resolve) => {
+            const onClose = () => resolve();
+            listeners.push([socket, onClose]);
+            socket.once("close", onClose);
+          }),
+      );
+    try {
+      await super.close(force);
+      await Promise.all(socketsClosed);
+    } finally {
+      for (const [socket, onClose] of listeners) {
+        socket.off("close", onClose);
+      }
+    }
   }
 }
