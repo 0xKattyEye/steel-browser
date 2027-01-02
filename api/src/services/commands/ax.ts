@@ -5,6 +5,7 @@ export type AXNode = Protocol.Accessibility.AXNode;
 export const ITEM_NODE_LIMIT = 500;
 
 const ZERO_WIDTH = /[﻿​‌‍⁠]/g;
+const SPECIAL_NAME_CHAR = /[ ​‌‍⁠]/;
 
 export function axString(value: Protocol.Accessibility.AXValue | undefined): string {
   const raw = value?.value;
@@ -18,6 +19,9 @@ export function axString(value: Protocol.Accessibility.AXValue | undefined): str
 }
 
 export function normalizeName(name: string): string {
+  if (!SPECIAL_NAME_CHAR.test(name)) {
+    return name;
+  }
   return name.replace(/ /g, " ").replace(ZERO_WIDTH, "");
 }
 
@@ -39,16 +43,41 @@ export function lostText(before: string, after: string): boolean {
 const VALUE_ROLES = new Set(["ColorWell", "Date", "DateTime", "InputTime", "slider", "spinbutton"]);
 
 export function holdsValue(node: AXNode): boolean {
-  return (
-    VALUE_ROLES.has(axString(node.role)) ||
-    (node.properties?.some((property) => property.name === "editable") ?? false)
-  );
+  const raw = node.role?.value;
+  const role =
+    typeof raw === "string"
+      ? raw
+      : typeof raw === "number" || typeof raw === "boolean"
+      ? String(raw)
+      : "";
+  if (VALUE_ROLES.has(role)) {
+    return true;
+  }
+  const props = node.properties;
+  if (!props) {
+    return false;
+  }
+  for (let i = 0; i < props.length; i++) {
+    if (props[i].name === "editable") {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function textSignature(nodes: AXNode[]): string {
-  return nodes
-    .filter((node) => !node.ignored && axString(node.role) === "StaticText")
-    .map((node) => normalizeName(axString(node.name)))
-    .sort()
-    .join("\u0001");
+  let parts: string[] | undefined;
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i];
+    if (!node.ignored && axString(node.role) === "StaticText") {
+      (parts ??= []).push(normalizeName(axString(node.name)));
+    }
+  }
+  if (!parts) {
+    return "";
+  }
+  if (parts.length > 1) {
+    parts.sort();
+  }
+  return parts.join("\u0001");
 }
