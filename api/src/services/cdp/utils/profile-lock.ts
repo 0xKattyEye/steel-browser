@@ -87,9 +87,31 @@ const defaultDeps: ProfileLockDeps = {
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 };
 
+function normalizeDir(dir: string): string {
+  return dir.length > 1 ? dir.replace(/\/+$/, "") || "/" : dir;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function matchesUserDataDirFlag(command: string, dir: string): boolean {
+  const escaped = escapeRegExp(dir);
+  const trailingSlashes = dir === "/" ? "/?" : "/*";
+  const pattern = new RegExp(
+    `(?:^|\\s)(?:"--user-data-dir=${escaped}${trailingSlashes}"|'--user-data-dir=${escaped}${trailingSlashes}'|--user-data-dir="${escaped}${trailingSlashes}"|--user-data-dir='${escaped}${trailingSlashes}'|--user-data-dir=${escaped}${trailingSlashes}(?=$|\\s))(?=$|\\s)`,
+  );
+  return pattern.test(command);
+}
+
 function usesProfile(info: ProcessInfo, userDataDir: string): boolean {
-  const flags = [userDataDir, path.resolve(userDataDir)].map((dir) => `--user-data-dir=${dir}`);
-  return flags.some((flag) => info.command.endsWith(flag) || info.command.includes(`${flag} `));
+  const dirs = new Set([normalizeDir(userDataDir), normalizeDir(path.resolve(userDataDir))]);
+  for (const dir of dirs) {
+    if (matchesUserDataDirFlag(info.command, dir)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 async function clearLock(userDataDir: string, deps: ProfileLockDeps) {

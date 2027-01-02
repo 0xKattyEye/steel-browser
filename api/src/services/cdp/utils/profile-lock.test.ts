@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { lstat, mkdtemp, readlink, rm, symlink } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readlink, rm, symlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
@@ -26,10 +26,11 @@ afterEach(async () => {
   await rm(dir, { recursive: true, force: true });
 });
 
-async function lockProfile(host: string, pid: number) {
-  await symlink(`${host}-${pid}`, path.join(dir, "SingletonLock"));
-  await symlink(path.join(dir, "missing-socket"), path.join(dir, "SingletonSocket"));
-  await symlink("12345", path.join(dir, "SingletonCookie"));
+async function lockProfile(host: string, pid: number, targetDir = dir) {
+  await mkdir(targetDir, { recursive: true });
+  await symlink(`${host}-${pid}`, path.join(targetDir, "SingletonLock"));
+  await symlink(path.join(targetDir, "missing-socket"), path.join(targetDir, "SingletonSocket"));
+  await symlink("12345", path.join(targetDir, "SingletonCookie"));
 }
 
 const exists = (name: string) =>
@@ -179,6 +180,101 @@ describe("releaseStaleProfileLock", () => {
     expect(signals).toEqual([]);
     expect(await exists("SingletonLock")).toBe(true);
   });
+
+  for (const [label, buildCase] of [
+    [
+      "trailing slash on command flag",
+      (d: string) => ({
+        profileDir: d,
+        command: `/usr/bin/chromium --user-data-dir=${d}/ --headless=new`,
+      }),
+    ],
+    [
+      "trailing slash on userDataDir argument",
+      (d: string) => ({
+        profileDir: `${d}/`,
+        command: `/usr/bin/chromium --headless=new --user-data-dir=${d}`,
+      }),
+    ],
+    [
+      "double-quoted flag value with spaces",
+      (d: string) => ({
+        profileDir: `${d}/my profile`,
+        command: `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir="${d}/my profile" --headless=new`,
+      }),
+    ],
+    [
+      "double-quoted entire flag with spaces and trailing slash",
+      (d: string) => ({
+        profileDir: `${d}/my profile`,
+        command: `/usr/bin/chromium "--user-data-dir=${d}/my profile/" --headless=new`,
+      }),
+    ],
+    [
+      "single-quoted flag value",
+      (d: string) => ({
+        profileDir: `${d}/my profile`,
+        command: `/usr/bin/chromium --user-data-dir='${d}/my profile' --headless=new`,
+      }),
+    ],
+    [
+      "single-quoted entire flag",
+      (d: string) => ({
+        profileDir: `${d}/my profile`,
+        command: `/usr/bin/chromium '--user-data-dir=${d}/my profile' --headless=new`,
+      }),
+    ],
+    [
+      "path containing regex metacharacters",
+      (d: string) => ({
+        profileDir: `${d}/profile+1(2)[3]`,
+        command: `/usr/bin/chromium --user-data-dir="${d}/profile+1(2)[3]/" --headless=new`,
+      }),
+    ],
+  ] as const) {
+    test(`matches profile with ${label}`, async () => {
+      const { profileDir, command } = buildCase(dir);
+      await lockProfile(HOST, 4110, profileDir);
+      const { deps } = fakeSystem({ 4110: { ppid: 1, command } });
+
+      await expect(releaseStaleProfileLock(profileDir, undefined, deps)).resolves.toEqual({
+        status: "stopped",
+        pid: 4110,
+      });
+    });
+  }
+
+  for (const [label, buildCommand] of [
+    [
+      "flag embedded inside another option value",
+      (d: string) => `/usr/bin/chromium --wrapper-arg=--user-data-dir=${d} --headless=new`,
+    ],
+    [
+      "trailing characters immediately after double-quoted value",
+      (d: string) => `/usr/bin/chromium --user-data-dir="${d}"extra --headless=new`,
+    ],
+    [
+      "trailing characters immediately after double-quoted flag",
+      (d: string) => `/usr/bin/chromium "--user-data-dir=${d}"extra --headless=new`,
+    ],
+    [
+      "quoted sibling profile",
+      (d: string) => `/usr/bin/chromium --user-data-dir="${d}-other" --headless=new`,
+    ],
+  ] as const) {
+    test(`rejects non-matching command line with ${label}`, async () => {
+      const command = buildCommand(dir);
+      await lockProfile(HOST, 4111);
+      const { deps, signals } = fakeSystem({ 4111: { ppid: 1, command } });
+
+      await expect(releaseStaleProfileLock(dir, undefined, deps)).resolves.toEqual({
+        status: "skipped",
+        reason: "PID 4111 does not use this profile",
+      });
+      expect(signals).toEqual([]);
+      expect(await exists("SingletonLock")).toBe(true);
+    });
+  }
 
   test("stops a Chrome this process launched but no longer tracks", async () => {
     await lockProfile(HOST, 4109);
