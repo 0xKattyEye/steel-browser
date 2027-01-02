@@ -106,6 +106,125 @@ describe("mergePageStorage", () => {
     expect(merged.data.localStorage).toEqual({ "a.com": { x: "1", y: "2" } });
     expect(merged.pages).toEqual({ ok: 2, gone: 1, failed: 0, timed_out: 1, crashed: 1 });
   });
+
+  it("matches reference quadratic spread semantics without mutating caller inputs", () => {
+    const page1 = {
+      outcome: "ok" as const,
+      data: {
+        localStorage: { "a.com": { a: "1", b: "2" }, "only1.com": { k: "v" } },
+        sessionStorage: { "a.com": { s1: "x" } },
+        indexedDB: {
+          "a.com": [{ id: 1, name: "db1", data: [{ id: 1, name: "s", records: [] }] }],
+        },
+      },
+    };
+    const page2 = {
+      outcome: "ok" as const,
+      data: {
+        localStorage: { "a.com": { b: "override", c: "3" } },
+        sessionStorage: { "a.com": { s2: "y" } },
+        indexedDB: {
+          "a.com": [{ id: 2, name: "db2", data: [] }],
+        },
+      },
+    };
+    const page3 = {
+      outcome: "failed" as const,
+      data: {
+        localStorage: { "a.com": { d: "4" } },
+        sessionStorage: { "a.com": { s1: "z" } },
+        indexedDB: { "a.com": [] },
+      },
+    };
+
+    const snapshot = JSON.stringify([page1, page2, page3]);
+    const merged = mergePageStorage([page1, page2, page3], 2);
+
+    expect(merged.data.localStorage).toEqual({
+      "a.com": { a: "1", b: "override", c: "3", d: "4" },
+      "only1.com": { k: "v" },
+    });
+    expect(Object.keys(merged.data.localStorage!["a.com"])).toEqual(["a", "b", "c", "d"]);
+    expect(merged.data.sessionStorage).toEqual({ "a.com": { s1: "z", s2: "y" } });
+    expect(merged.data.indexedDB).toEqual({
+      "a.com": [
+        { id: 1, name: "db1", data: [{ id: 1, name: "s", records: [] }] },
+        { id: 2, name: "db2", data: [] },
+      ],
+    });
+    expect(merged.pages).toEqual({ ok: 2, gone: 0, failed: 1, timed_out: 0, crashed: 2 });
+
+    // Mutating merged result must not affect inputs, and inputs remain unchanged.
+    expect(JSON.stringify([page1, page2, page3])).toBe(snapshot);
+    merged.data.localStorage!["a.com"].a = "mutated";
+    merged.data.indexedDB!["a.com"].push({ id: 3, name: "db3", data: [] });
+    expect(page1.data.localStorage["a.com"].a).toBe("1");
+    expect(page1.data.indexedDB["a.com"]).toHaveLength(1);
+  });
+
+  it("preserves __proto__ as an own data property and handles prototype-key domains safely", () => {
+    const protoRecord = JSON.parse('{"__proto__":"p1","a":"1"}') as Record<string, string>;
+    const protoRecord2 = JSON.parse('{"__proto__":"p2","b":"2"}') as Record<string, string>;
+    const nullProtoDomains: Record<string, Record<string, string>> = Object.create(null);
+    nullProtoDomains["toString"] = { x: "1" };
+
+    const merged = mergePageStorage([
+      {
+        data: { localStorage: { "a.com": protoRecord }, sessionStorage: {}, indexedDB: {} },
+        outcome: "ok",
+      },
+      {
+        data: { localStorage: { "a.com": protoRecord2 }, sessionStorage: {}, indexedDB: {} },
+        outcome: "ok",
+      },
+      {
+        data: { localStorage: nullProtoDomains, sessionStorage: {}, indexedDB: {} },
+        outcome: "ok",
+      },
+    ]);
+
+    const aRec = merged.data.localStorage!["a.com"];
+    expect(Object.hasOwn(aRec, "__proto__")).toBe(true);
+    expect(aRec["__proto__"]).toBe("p2");
+    expect(Object.getPrototypeOf(aRec)).toBe(Object.prototype);
+    expect(aRec.a).toBe("1");
+    expect(aRec.b).toBe("2");
+    expect(Object.hasOwn(merged.data.localStorage!, "toString")).toBe(true);
+    expect((merged.data.localStorage as Record<string, Record<string, string>>).toString).toEqual({
+      x: "1",
+    });
+  });
+
+  it("falls back safely when Object.prototype has an enumerable property", () => {
+    const proto = Object.prototype as Record<string, unknown>;
+    proto.__steelSessionTestPolluted = "bad";
+    try {
+      const merged = mergePageStorage([
+        {
+          data: { localStorage: { "a.com": { k: "v" } }, sessionStorage: {}, indexedDB: {} },
+          outcome: "ok",
+        },
+      ]);
+      expect(merged.data.localStorage).toEqual({ "a.com": { k: "v" } });
+    } finally {
+      delete proto.__steelSessionTestPolluted;
+    }
+  });
+
+  it("handles undefined optional storage maps and empty indexedDB arrays cleanly", () => {
+    const merged = mergePageStorage([
+      { data: { localStorage: { "a.com": { k: "1" } } } as unknown as SessionData, outcome: "ok" },
+      {
+        data: { sessionStorage: { "b.com": { s: "2" } } } as unknown as SessionData,
+        outcome: "ok",
+      },
+    ]);
+    expect(merged.data).toEqual({
+      localStorage: { "a.com": { k: "1" } },
+      sessionStorage: { "b.com": { s: "2" } },
+      indexedDB: {},
+    });
+  });
 });
 
 describe("collectSessionData", () => {

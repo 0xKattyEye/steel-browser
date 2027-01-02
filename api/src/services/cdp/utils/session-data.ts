@@ -49,27 +49,86 @@ export function emptyPageCounts(): PageCounts {
   return { ok: 0, gone: 0, failed: 0, timed_out: 0, crashed: 0 };
 }
 
-export function mergePageStorage(results: PageStorage[], crashed = 0): PagesStorage {
-  const data: SessionData = { localStorage: {}, sessionStorage: {}, indexedDB: {} };
-  const pages = { ...emptyPageCounts(), crashed };
+function hasEnumerableObjectProto(): boolean {
+  for (const _ in Object.prototype) {
+    return true;
+  }
+  return false;
+}
 
-  for (const { data: item, outcome } of results) {
+function assignRecord(target: Record<string, string>, source: Record<string, string>): void {
+  for (const key in source) {
+    if (key === "__proto__") {
+      Object.defineProperty(target, key, {
+        value: source[key],
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    } else {
+      target[key] = source[key];
+    }
+  }
+}
+
+export function mergePageStorage(results: PageStorage[], crashed = 0): PagesStorage {
+  const localStorage: Record<string, Record<string, string>> = {};
+  const sessionStorage: Record<string, Record<string, string>> = {};
+  const indexedDB: NonNullable<SessionData["indexedDB"]> = {};
+  const data: SessionData = { localStorage, sessionStorage, indexedDB };
+  const pages = { ...emptyPageCounts(), crashed };
+  const cleanProto = !hasEnumerableObjectProto();
+
+  for (let r = 0; r < results.length; r++) {
+    const { data: item, outcome } = results[r];
     pages[outcome]++;
 
-    for (const domain in item.localStorage) {
-      data.localStorage![domain] = {
-        ...(data.localStorage![domain] || {}),
-        ...item.localStorage[domain],
-      };
+    const itemLocal = item.localStorage;
+    if (itemLocal) {
+      for (const domain in itemLocal) {
+        if (!cleanProto && !Object.hasOwn(itemLocal, domain)) {
+          continue;
+        }
+        const source = itemLocal[domain];
+        if (Object.hasOwn(localStorage, domain)) {
+          assignRecord(localStorage[domain], source);
+        } else {
+          localStorage[domain] = { ...source };
+        }
+      }
     }
-    for (const domain in item.sessionStorage) {
-      data.sessionStorage![domain] = {
-        ...(data.sessionStorage![domain] || {}),
-        ...item.sessionStorage[domain],
-      };
+
+    const itemSession = item.sessionStorage;
+    if (itemSession) {
+      for (const domain in itemSession) {
+        if (!cleanProto && !Object.hasOwn(itemSession, domain)) {
+          continue;
+        }
+        const source = itemSession[domain];
+        if (Object.hasOwn(sessionStorage, domain)) {
+          assignRecord(sessionStorage[domain], source);
+        } else {
+          sessionStorage[domain] = { ...source };
+        }
+      }
     }
-    for (const domain in item.indexedDB) {
-      data.indexedDB![domain] = [...(data.indexedDB![domain] || []), ...item.indexedDB[domain]];
+
+    const itemIdb = item.indexedDB;
+    if (itemIdb) {
+      for (const domain in itemIdb) {
+        if (!cleanProto && !Object.hasOwn(itemIdb, domain)) {
+          continue;
+        }
+        const entries = itemIdb[domain];
+        if (Object.hasOwn(indexedDB, domain)) {
+          const target = indexedDB[domain];
+          for (let i = 0; i < entries.length; i++) {
+            target.push(entries[i]);
+          }
+        } else {
+          indexedDB[domain] = entries.slice();
+        }
+      }
     }
   }
 
@@ -102,6 +161,47 @@ function pagesComplete(outcome: StepOutcome<PagesStorage>): boolean {
   return gone + failed + timed_out + crashed === 0;
 }
 
+function setOwn<T>(target: Record<string, T>, key: string, value: T): void {
+  if (key === "__proto__") {
+    Object.defineProperty(target, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  } else {
+    target[key] = value;
+  }
+}
+
+function mergeDomainMaps<T>(
+  diskMap: Record<string, T> | undefined,
+  pageMap: Record<string, T> | undefined,
+): Record<string, T> {
+  if (!diskMap && !pageMap) {
+    return {};
+  }
+  if (!pageMap) {
+    return { ...diskMap };
+  }
+  if (!diskMap) {
+    return { ...pageMap };
+  }
+  const merged: Record<string, T> = {};
+  const cleanProto = !hasEnumerableObjectProto();
+  for (const domain in diskMap) {
+    if (cleanProto || Object.hasOwn(diskMap, domain)) {
+      setOwn(merged, domain, diskMap[domain]);
+    }
+  }
+  for (const domain in pageMap) {
+    if (cleanProto || Object.hasOwn(pageMap, domain)) {
+      setOwn(merged, domain, pageMap[domain]);
+    }
+  }
+  return merged;
+}
+
 // Live page storage wins over disk because Chrome writes localStorage to disk lazily.
 export async function collectSessionData(
   sources: SessionDataSources,
@@ -118,9 +218,9 @@ export async function collectSessionData(
   const fromPages = pages.status === "ok" ? pages.value.data : {};
 
   const result: SessionData = {
-    localStorage: { ...(fromDisk.localStorage || {}), ...(fromPages.localStorage || {}) },
-    sessionStorage: { ...(fromDisk.sessionStorage || {}), ...(fromPages.sessionStorage || {}) },
-    indexedDB: { ...(fromDisk.indexedDB || {}), ...(fromPages.indexedDB || {}) },
+    localStorage: mergeDomainMaps(fromDisk.localStorage, fromPages.localStorage),
+    sessionStorage: mergeDomainMaps(fromDisk.sessionStorage, fromPages.sessionStorage),
+    indexedDB: mergeDomainMaps(fromDisk.indexedDB, fromPages.indexedDB),
   };
   if (cookies.status === "ok") result.cookies = cookies.value;
 
