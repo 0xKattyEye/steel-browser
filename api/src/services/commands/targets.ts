@@ -397,7 +397,7 @@ export async function locate(scope: Scope, locator: Locator): Promise<Match[]> {
   const visible: boolean[] = Array.isArray(shown.value) ? shown.value : [];
   const matches: Match[] = [];
   for (const property of properties) {
-    if (!/^\d+$/.test(property.name) || !property.value?.objectId) {
+    if (!isArrayIndex(property.name) || !property.value?.objectId) {
       continue;
     }
     const { node } = await scope.session.send("DOM.describeNode", {
@@ -460,7 +460,8 @@ export async function resolveLocator(
       `The element for ${describeTarget(locator)} left the page.`,
     );
   }
-  const name = (await axNode(scope.session, match.backendNodeId))?.name ?? "";
+  const initial = await axNode(scope.session, match.backendNodeId);
+  const name = initial?.name ?? "";
   element.recheck = async () => {
     const now = await axNode(scope.session, match.backendNodeId);
     if (now && now.name !== name) {
@@ -472,7 +473,7 @@ export async function resolveLocator(
     }
   };
   if (expect) {
-    const current = await axNode(scope.session, match.backendNodeId);
+    const current = initial;
     if (!fits(current, expect)) {
       throw new CommandError(
         "element_not_found",
@@ -654,60 +655,365 @@ async function worldOf(scope: Scope): Promise<number> {
   return scope.tab.world(scope.session, scope.frameId, loaderId);
 }
 
+function isArrayIndex(name: string): boolean {
+  const len = name.length;
+  if (len === 0) {
+    return false;
+  }
+  for (let i = 0; i < len; i++) {
+    const c = name.charCodeAt(i);
+    if (c < 48 || c > 57) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isWhitespaceCode(c: number): boolean {
+  return (
+    c === 32 ||
+    (c >= 9 && c <= 13) ||
+    c === 160 ||
+    c === 0x1680 ||
+    (c >= 0x2000 && c <= 0x200a) ||
+    c === 0x2028 ||
+    c === 0x2029 ||
+    c === 0x202f ||
+    c === 0x205f ||
+    c === 0x3000
+  );
+}
+
+function isZeroWidthCode(c: number): boolean {
+  return c === 0xfeff || c === 0x200b || c === 0x200c || c === 0x200d || c === 0x2060;
+}
+
+function collapseWhitespace(text: string): string {
+  const len = text.length;
+  if (len === 0) {
+    return "";
+  }
+  let clean = true;
+  let prevSpace = false;
+  for (let i = 0; i < len; i++) {
+    const c = text.charCodeAt(i);
+    if ((c - 0x21) >>> 0 <= 0x5d) {
+      prevSpace = false;
+      continue;
+    }
+    if (c === 32) {
+      if (prevSpace || i === 0 || i === len - 1) {
+        clean = false;
+        break;
+      }
+      prevSpace = true;
+      continue;
+    }
+    if (isWhitespaceCode(c)) {
+      clean = false;
+      break;
+    }
+    prevSpace = false;
+  }
+  if (clean) {
+    return text;
+  }
+  let out = "";
+  let inSpace = false;
+  let chunkStart = 0;
+  for (let i = 0; i < len; i++) {
+    const c = text.charCodeAt(i);
+    if ((c - 0x21) >>> 0 <= 0x5d || (c !== 32 && !isWhitespaceCode(c))) {
+      if (inSpace && out.length > 0) {
+        out += " ";
+      }
+      inSpace = false;
+      continue;
+    }
+    if (i > chunkStart) {
+      out += text.slice(chunkStart, i);
+    }
+    chunkStart = i + 1;
+    inSpace = true;
+  }
+  if (chunkStart < len) {
+    out += text.slice(chunkStart);
+  }
+  return out;
+}
+
+function normalizeAxName(raw: string): string {
+  const len = raw.length;
+  if (len === 0) {
+    return "";
+  }
+  let clean = true;
+  let prevSpace = false;
+  for (let i = 0; i < len; i++) {
+    const c = raw.charCodeAt(i);
+    if ((c - 0x21) >>> 0 <= 0x5d) {
+      prevSpace = false;
+      continue;
+    }
+    if (c === 32) {
+      if (prevSpace || i === 0 || i === len - 1) {
+        clean = false;
+        break;
+      }
+      prevSpace = true;
+      continue;
+    }
+    if (isWhitespaceCode(c) || isZeroWidthCode(c)) {
+      clean = false;
+      break;
+    }
+    prevSpace = false;
+  }
+  if (clean) {
+    return raw;
+  }
+  let out = "";
+  let inSpace = false;
+  let chunkStart = 0;
+  for (let i = 0; i < len; i++) {
+    const c = raw.charCodeAt(i);
+    if (isZeroWidthCode(c)) {
+      if (i > chunkStart) {
+        if (inSpace && out.length > 0) {
+          out += " ";
+        }
+        inSpace = false;
+        out += raw.slice(chunkStart, i);
+      }
+      chunkStart = i + 1;
+      continue;
+    }
+    if ((c - 0x21) >>> 0 <= 0x5d || (c !== 32 && !isWhitespaceCode(c))) {
+      if (inSpace && out.length > 0) {
+        out += " ";
+      }
+      inSpace = false;
+      continue;
+    }
+    if (i > chunkStart) {
+      out += raw.slice(chunkStart, i);
+    }
+    chunkStart = i + 1;
+    inSpace = true;
+  }
+  if (chunkStart < len) {
+    out += raw.slice(chunkStart);
+  }
+  return out;
+}
+
+function matchAxRole(
+  rawValue: Protocol.Accessibility.AXValue["value"] | undefined,
+  wantedRole: string,
+  skipCommonNonMatch: boolean,
+): string | null {
+  if (typeof rawValue === "string") {
+    if (rawValue === wantedRole) {
+      return rawValue;
+    }
+    if (
+      skipCommonNonMatch &&
+      (rawValue === "StaticText" ||
+        rawValue === "InlineTextBox" ||
+        rawValue === "generic" ||
+        rawValue === "none" ||
+        rawValue === "paragraph")
+    ) {
+      return null;
+    }
+    return ariaRole(rawValue) === wantedRole ? rawValue : null;
+  }
+  if (typeof rawValue === "number" || typeof rawValue === "boolean") {
+    const s = String(rawValue);
+    return ariaRole(s) === wantedRole ? s : null;
+  }
+  return wantedRole === "" ? "" : null;
+}
+
+// Synchronous DFS workspace buffers (never hold references to input nodes; safe across
+// non-reentrant synchronous traversals on Node's single-threaded event loop).
+let dfsVisitedGen = new Uint16Array(0);
+let dfsStack = new Int32Array(0);
+let dfsRoots = new Int32Array(0);
+let dfsGeneration = 0;
+
+function ensureDfsCapacity(size: number): void {
+  if (dfsVisitedGen.length < size) {
+    const cap = Math.max(size, dfsVisitedGen.length * 2, 1024);
+    dfsVisitedGen = new Uint16Array(cap);
+    dfsStack = new Int32Array(cap);
+    dfsRoots = new Int32Array(cap);
+  }
+}
+
+function nextDfsGeneration(cap: number): number {
+  dfsGeneration++;
+  if (dfsGeneration === 0 || dfsGeneration > 0xfffe) {
+    dfsVisitedGen.fill(0, 0, cap);
+    dfsGeneration = 1;
+  }
+  return dfsGeneration;
+}
+
 async function byRole(scope: Scope, locator: Locator): Promise<Match[]> {
   const { nodes } = await scope.session.send(
     "Accessibility.getFullAXTree",
     scope.root ? {} : { frameId: scope.frameId },
   );
-  const role = ariaRole(locator.role!);
-  const wanted = whitespace(locator.name ?? "");
-  const matches: Match[] = [];
-  for (const node of treeOrder(nodes)) {
-    if (node.ignored || node.backendDOMNodeId === undefined) {
-      continue;
+  const n = nodes.length;
+  if (n === 0) {
+    return [];
+  }
+
+  const wantedRole = ariaRole(locator.role!);
+  const skipCommonNonMatch =
+    wantedRole !== "statictext" &&
+    wantedRole !== "inlinetextbox" &&
+    wantedRole !== "generic" &&
+    wantedRole !== "none" &&
+    wantedRole !== "paragraph";
+  const hasNameFilter = locator.name !== undefined;
+  const wantedName = hasNameFilter ? collapseWhitespace(locator.name!) : "";
+  const exact = locator.exact === true;
+  const wantedLower = hasNameFilter && !exact ? wantedName.toLowerCase() : "";
+  const wantedLen = wantedName.length;
+
+  ensureDfsCapacity(n);
+  const visitedGen = dfsVisitedGen;
+  const gen = nextDfsGeneration(n);
+
+  // Single-pass null-prototype index construction + root collection.
+  // When all non-root nodes appear after their parents (standard topological AX order),
+  // maybeRootCount stays 0 and we skip the second 50k-node root scan completely.
+  const indexByNodeId: Record<string, number | undefined> = Object.create(null);
+  let rootCount = 0;
+  let maybeRootCount = 0;
+  for (let i = 0; i < n; i++) {
+    const node = nodes[i];
+    indexByNodeId[node.nodeId] = i;
+    const parentId = node.parentId;
+    if (!parentId) {
+      dfsRoots[rootCount++] = i;
+    } else if (indexByNodeId[parentId] === undefined) {
+      dfsRoots[rootCount + maybeRootCount++] = i;
     }
-    if (ariaRole(axString(node.role)) !== role) {
-      continue;
+  }
+
+  let stack = dfsStack;
+  let sp = 0;
+  if (maybeRootCount === 0) {
+    for (let k = rootCount - 1; k >= 0; k--) {
+      stack[sp++] = dfsRoots[k];
     }
-    const name = whitespace(normalizeName(axString(node.name)));
-    if (locator.name !== undefined) {
-      const fits = locator.exact
-        ? name === wanted
-        : name.toLowerCase().includes(wanted.toLowerCase());
-      if (!fits) {
-        continue;
+  } else {
+    // Fall back to exact ascending nodes[] root scan when orphans/out-of-order nodes exist.
+    sp = 0;
+    for (let i = n - 1; i >= 0; i--) {
+      const parentId = nodes[i].parentId;
+      if (!parentId || indexByNodeId[parentId] === undefined) {
+        stack[sp++] = i;
       }
     }
-    matches.push({
-      backendNodeId: node.backendDOMNodeId,
-      role: axString(node.role),
-      name,
-      visible: true,
-    });
   }
-  return matches;
-}
 
-function treeOrder<T extends { nodeId: string; parentId?: string; childIds?: string[] }>(
-  nodes: T[],
-): T[] {
-  const byId = new Map(nodes.map((node) => [node.nodeId, node]));
-  const ordered: T[] = [];
-  const seen = new Set<string>();
-  const stack = nodes.filter((node) => !node.parentId || !byId.has(node.parentId)).reverse();
-  while (stack.length > 0) {
-    const node = stack.pop()!;
-    if (seen.has(node.nodeId)) {
+  const matches: Match[] = [];
+  let visitedCount = 0;
+
+  while (sp > 0) {
+    const idx = stack[--sp];
+    if (visitedGen[idx] === gen) {
       continue;
     }
-    seen.add(node.nodeId);
-    ordered.push(node);
-    const children = (node.childIds ?? []).flatMap((id) => byId.get(id) ?? []);
-    for (let index = children.length - 1; index >= 0; index--) {
-      stack.push(children[index]);
+    visitedGen[idx] = gen;
+    visitedCount++;
+
+    const node = nodes[idx];
+    if (!node.ignored && node.backendDOMNodeId !== undefined) {
+      const rawRoleValue = node.role?.value;
+      const matchedRole = matchAxRole(rawRoleValue, wantedRole, skipCommonNonMatch);
+      if (matchedRole !== null) {
+        const rawName = node.name?.value;
+        const rawNameStr =
+          typeof rawName === "string"
+            ? rawName
+            : typeof rawName === "number" || typeof rawName === "boolean"
+            ? String(rawName)
+            : "";
+        const name = normalizeAxName(rawNameStr);
+        if (
+          !hasNameFilter ||
+          (name.length >= wantedLen &&
+            (exact ? name === wantedName : name.toLowerCase().includes(wantedLower)))
+        ) {
+          matches.push({
+            backendNodeId: node.backendDOMNodeId,
+            role: matchedRole,
+            name,
+            visible: true,
+          });
+        }
+      }
+    }
+
+    const childIds = node.childIds;
+    if (childIds !== undefined && childIds.length > 0) {
+      const needed = sp + childIds.length;
+      if (needed > stack.length) {
+        const grown = new Int32Array(needed * 2);
+        grown.set(stack);
+        stack = grown;
+        dfsStack = grown;
+      }
+      for (let j = childIds.length - 1; j >= 0; j--) {
+        const childIdx = indexByNodeId[childIds[j]];
+        if (childIdx !== undefined) {
+          stack[sp++] = childIdx;
+        }
+      }
     }
   }
-  return ordered.concat(nodes.filter((node) => !seen.has(node.nodeId)));
+
+  if (visitedCount < n) {
+    for (let i = 0; i < n; i++) {
+      if (visitedGen[i] !== gen) {
+        const node = nodes[i];
+        if (node.ignored || node.backendDOMNodeId === undefined) {
+          continue;
+        }
+        const matchedRole = matchAxRole(node.role?.value, wantedRole, skipCommonNonMatch);
+        if (matchedRole === null) {
+          continue;
+        }
+        const rawName = node.name?.value;
+        const rawNameStr =
+          typeof rawName === "string"
+            ? rawName
+            : typeof rawName === "number" || typeof rawName === "boolean"
+            ? String(rawName)
+            : "";
+        const name = normalizeAxName(rawNameStr);
+        if (
+          !hasNameFilter ||
+          (name.length >= wantedLen &&
+            (exact ? name === wantedName : name.toLowerCase().includes(wantedLower)))
+        ) {
+          matches.push({
+            backendNodeId: node.backendDOMNodeId,
+            role: matchedRole,
+            name,
+            visible: true,
+          });
+        }
+      }
+    }
+  }
+
+  return matches;
 }
 
 function ariaRole(role: string): string {
@@ -716,7 +1022,7 @@ function ariaRole(role: string): string {
 }
 
 function whitespace(text: string): string {
-  return text.replace(/\s+/g, " ").trim();
+  return collapseWhitespace(text);
 }
 
 function fits(current: { role: string; name: string } | null, expect: Expectation): boolean {
@@ -795,8 +1101,8 @@ async function walkText(
   const collected: AXNode[] = [root];
   const seen = new Set([root.nodeId]);
   const queue: AXNode[] = [root];
-  while (queue.length > 0) {
-    const node = queue.shift()!;
+  for (let head = 0; head < queue.length; head++) {
+    const node = queue[head];
     if (!node.childIds?.length || holdsValue(node)) {
       continue;
     }
