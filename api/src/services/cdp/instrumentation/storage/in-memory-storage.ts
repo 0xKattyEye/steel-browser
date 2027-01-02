@@ -16,6 +16,9 @@ export class InMemoryStorage implements LogStorage {
   private maxEvents: number;
 
   constructor(maxEvents: number = 10000) {
+    if (!Number.isInteger(maxEvents) || maxEvents < 0) {
+      throw new RangeError("maxEvents must be a non-negative integer");
+    }
     this.maxEvents = maxEvents;
   }
 
@@ -24,6 +27,10 @@ export class InMemoryStorage implements LogStorage {
   }
 
   async write(event: BrowserEventUnion, context: Record<string, any>): Promise<void> {
+    if (this.maxEvents === 0) {
+      return;
+    }
+
     this.events.push({
       event,
       context,
@@ -77,7 +84,7 @@ export class InMemoryStorage implements LogStorage {
 
     const events: BrowserEventUnion[] = filtered
       .slice(offset, offset + limit)
-      .map((e) => ({ ...e.event, ...e.context }));
+      .map((e) => ({ ...e.context, ...e.event }));
 
     return {
       events,
@@ -100,12 +107,22 @@ export class InMemoryStorage implements LogStorage {
     newestEvent: Date | null;
     sizeBytes: number;
   }> {
-    const timestamps = this.events.map((e) => e.timestamp.getTime());
+    let oldest = Infinity;
+    let newest = -Infinity;
+
+    for (const entry of this.events) {
+      const time = entry.timestamp.getTime();
+      if (Number.isNaN(time)) {
+        continue;
+      }
+      if (time < oldest) oldest = time;
+      if (time > newest) newest = time;
+    }
 
     return {
       totalEvents: this.events.length,
-      oldestEvent: timestamps.length > 0 ? new Date(Math.min(...timestamps)) : null,
-      newestEvent: timestamps.length > 0 ? new Date(Math.max(...timestamps)) : null,
+      oldestEvent: oldest === Infinity ? null : new Date(oldest),
+      newestEvent: newest === -Infinity ? null : new Date(newest),
       sizeBytes: JSON.stringify(this.events).length, // Approximate
     };
   }
